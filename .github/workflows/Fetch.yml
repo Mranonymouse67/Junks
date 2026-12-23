@@ -1,28 +1,238 @@
-name: Freestyle
+name: Neoteric patch (no sync)
+
 on:
   workflow_dispatch:
     inputs:
-      cmds:
-        description: "Any commands (separate with ;). Empty = run cmds.sh from repo"
+      branch:
+        description: Neoteric manifest branch
+        default: cnb
+      device_repo:
+        description: Your device tree git URL (optional)
         required: false
+      device_branch:
+        description: Device tree branch (blank = default)
+        required: false
+      voltage_branch:
+        description: VoltageOS branch for apps (blank = each repo's default)
+        required: false
+      apps:
+        description: AOSP apps to take from VoltageOS
+        default: Dialer Messaging Contacts Calendar DeskClock ExactCalculator Gallery2 Music Camera2 Email DocumentsUI SoundRecorder QuickSearchBox HTMLViewer
+      microg:
+        type: boolean
+        default: true
+      duress:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
-  run:
+  patch:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     env:
-      CMDS: ${{ inputs.cmds }}
+      BRANCH: ${{ inputs.branch }}
+      DEVICE_REPO: ${{ inputs.device_repo }}
+      DEVICE_BRANCH: ${{ inputs.device_branch }}
+      VOLTAGE_BRANCH: ${{ inputs.voltage_branch }}
+      APPS: ${{ inputs.apps }}
+      MICROG: ${{ inputs.microg }}
+      DURESS: ${{ inputs.duress }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Run
-        shell: bash
+      - name: Clone, patch, export
         run: |
-          mkdir -p out
-          if [ -n "$CMDS" ]; then printf '%s\n' "$CMDS" > out/run.sh
-          else cp cmds.sh out/run.sh; fi
-          bash out/run.sh 2>&1 | tee out/log.txt
-      - name: Upload output
+          git config --global user.name "gha"
+          git config --global user.email "gha@users.noreply.github.com"
+          cat > patch.py << 'PY'
+          import os, re, subprocess as sp, pathlib as pl, xml.etree.ElementTree as ET
+          from urllib.parse import urljoin
+
+          env = os.environ.get
+          root = pl.Path("src").resolve()
+          out = pl.Path("out").resolve()
+          out.mkdir(exist_ok=True)
+          report, repos = [], {}
+          MURL = "https://github.com/Neoteric-OS/android_manifest"
+
+          def log(msg):
+              print(msg, flush=True)
+              report.append(msg)
+
+          def git(d, *a, check=True):
+              return sp.run(["git", "-C", str(d), *a], check=check, text=True, capture_output=True)
+
+          def clone(url, rev, path):
+              d = root / path
+              d.mkdir(parents=True)
+              git(d, "init", "-q")
+              git(d, "fetch", "-q", "--depth=1", url, rev or "HEAD")
+              git(d, "checkout", "-q", "FETCH_HEAD")
+              repos[path] = (d, git(d, "rev-parse", "HEAD").stdout.strip())
+              log(f"cloned {path} <- {url} {rev or '(default)'}")
+              return d
+
+          # Read the manifest so URLs and revisions are not guessed
+          sp.run(["git", "clone", "-q", "--depth=1", "-b", env("BRANCH"), MURL, "manifest"], check=True)
+          remotes, projects, default = {}, {}, {}
+
+          def load(name):
+              for e in ET.parse(pl.Path("manifest") / name).getroot():
+                  if e.tag == "include":
+                      load(e.get("name"))
+                  elif e.tag == "remote":
+                      remotes[e.get("name")] = e.attrib
+                  elif e.tag == "default":
+                      default.update(e.attrib)
+                  elif e.tag == "project":
+                      projects[e.get("path") or e.get("name")] = e.attrib
+                  elif e.tag == "remove-project":
+                      for k, v in list(projects.items()):
+                          if v.get("name") == e.get("name") or k == e.get("path"):
+                              del projects[k]
+
+          load("default.xml")
+
+          def neo(path):
+              p = projects.get(path)
+              if not p:
+                  log(f"MISSING in manifest: {path}")
+                  return None
+              r = remotes[p.get("remote") or default.get("remote")]
+              url = urljoin(MURL, r["fetch"]).rstrip("/") + "/" + p["name"]
+              rev = p.get("revision") or r.get("revision") or default.get("revision")
+              return clone(url, rev, path)
+
+          vendor = neo("vendor/neoteric")
+          device = None
+          if env("DEVICE_REPO"):
+              device = clone(env("DEVICE_REPO"), env("DEVICE_BRANCH"), "device/target")
+
+          def makefiles():
+              for d in (vendor, device):
+                  if d:
+                      yield from d.rglob("*.mk")
+
+          # 1. Vanilla: wrap GApps includes
+          gapps = re.compile(r"^\s*(\$\(call inherit-product(-if-exists)?,|-?include\s).*(gms|gapps)", re.I)
+          hits = 0
+          for f in makefiles():
+              lines = f.read_text(errors="surrogateescape").split("\n")
+              new = []
+              for i, line in enumerate(lines):
+                  prev = new[-1] if new else ""
+                  if gapps.search(line) and not line.rstrip().endswith("\\") and "NEOTERIC_VANILLA" not in prev:
+                      new += ["ifneq ($(NEOTERIC_VANILLA),true)", line, "endif"]
+                      log(f"wrapped {f.relative_to(root)}:{i+1}: {line.strip()}")
+                      hits += 1
+                  else:
+                      new.append(line)
+              f.write_text("\n".join(new), errors="surrogateescape")
+          if not hits:
+              log("VANILLA: no GApps include found, check by hand")
+
+          products = []
+          if device:
+              products = [f for f in device.glob("*.mk")
+                          if re.search(r"^\s*PRODUCT_NAME\s*:?=", f.read_text(errors="ignore"), re.M)]
+          for f in products:
+              f.write_text("NEOTERIC_VANILLA := true\n" + f.read_text())
+              log(f"set NEOTERIC_VANILLA in {f.name}")
+          if not products:
+              log("TODO: add 'NEOTERIC_VANILLA := true' to your product makefile")
+
+          # 2. VoltageOS AOSP apps (go into a local manifest)
+          manifest = ['<?xml version="1.0" encoding="UTF-8"?>', "<manifest>",
+                      '  <remote name="voltage" fetch="https://github.com/VoltageOS" />',
+                      '  <remote name="lin4microg" fetch="https://github.com/lineageos4microg" />']
+          want, swapped = env("VOLTAGE_BRANCH"), 0
+          for app in env("APPS").split():
+              url = f"https://github.com/VoltageOS/packages_apps_{app}"
+              r = sp.run(["git", "ls-remote", "--symref", url, "HEAD", "refs/heads/*"], text=True,
+                         capture_output=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+              head = re.search(r"ref: refs/heads/(\S+)", r.stdout)
+              if r.returncode or not head:
+                  log(f"APP skipped {app}: no VoltageOS repo, keeping current one")
+                  continue
+              branch = want or head.group(1)
+              if f"refs/heads/{branch}\n" not in r.stdout:
+                  log(f"APP skipped {app}: no branch {branch}")
+                  continue
+              path = f"packages/apps/{app}"
+              if path in projects:
+                  manifest.append(f'  <remove-project path="{path}" />')
+              else:
+                  log(f"APP {app} is new to Neoteric: add it to PRODUCT_PACKAGES yourself")
+              manifest.append(f'  <project path="{path}" name="packages_apps_{app}" '
+                              f'remote="voltage" revision="{branch}" />')
+              log(f"APP {app} <- VoltageOS {branch}")
+              swapped += 1
+          log(f"{swapped} apps taken from VoltageOS (check branches match Android 17)")
+
+          fb = None
+          if env("MICROG") == "true" or env("DURESS") == "true":
+              fb = neo("frameworks/base")
+
+          # 3. microG
+          if env("MICROG") == "true":
+              found = git(fb, "grep", "-liE", "microg|fake.?(package.?)?signature", check=False).stdout
+              log("Spoofing matches in frameworks/base (verify by hand):\n" + found if found
+                  else "NO spoofing support found: cherry-pick LineageOS commits first")
+              gms = "https://github.com/lineageos4microg/android_vendor_partner_gms"
+              head = sp.check_output(["git", "ls-remote", "--symref", gms, "HEAD"], text=True)
+              gbranch = re.search(r"ref: refs/heads/(\S+)", head).group(1)
+              manifest.append('  <project path="vendor/partner_gms" name="android_vendor_partner_gms" '
+                              f'remote="lin4microg" revision="{gbranch}" />')
+              target = products or ([vendor / "config/common.mk"] if vendor and (vendor / "config/common.mk").exists() else [])
+              for f in target:
+                  with f.open("a") as h:
+                      h.write("\nPRODUCT_PACKAGES += GmsCore GsfProxy FakeStore\n")
+                  log(f"added microG packages to {f.relative_to(root)} (check module names)")
+              if not target:
+                  log("TODO: add PRODUCT_PACKAGES += GmsCore GsfProxy FakeStore")
+
+          (out / "voltage.xml").write_text("\n".join(manifest + ["</manifest>", ""]))
+
+          def commit(msg):
+              for d, _ in repos.values():
+                  git(d, "add", "-A")
+                  if git(d, "diff", "--cached", "--quiet", check=False).returncode:
+                      git(d, "commit", "-qm", msg)
+
+          commit("neoteric: vanilla and microG changes")
+
+          # 4. Duress PIN
+          if env("DURESS") == "true":
+              sp.run(["git", "clone", "-q", "--depth=1",
+                      "https://github.com/Daniel210191/infinity-x-duress-port", "duress"], check=True)
+              for path in ["frameworks/base", "packages/apps/Settings", "packages/modules/Permission",
+                           "frameworks/opt/telephony", "system/vold"]:
+                  d = repos[path][0] if path in repos else neo(path)
+                  patches = sorted(pl.Path("duress/patches", path.replace("/", "_")).resolve().glob("*.patch"))
+                  if not d or not patches:
+                      log(f"DURESS SKIPPED {path}: repo or patches missing")
+                      continue
+                  r = git(d, "am", "-3", *map(str, patches), check=False)
+                  if r.returncode:
+                      log(f"DURESS FAILED {path}:\n{r.stdout}{r.stderr}")
+                      git(d, "am", "--abort", check=False)
+                  else:
+                      log(f"DURESS applied {path} ({len(patches)} patches)")
+
+          # Export one patch folder per changed repo
+          for path, (d, base) in repos.items():
+              if git(d, "rev-list", "--count", f"{base}..HEAD").stdout.strip() != "0":
+                  name = path.replace("/", "_")
+                  git(d, "format-patch", "-q", "-o", str(out / "patches" / name), f"{base}..HEAD")
+                  log(f"exported patches for {path}")
+
+          (out / "report.txt").write_text("\n".join(report) + "\n")
+          PY
+          python3 patch.py
+
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: output
+          name: neoteric-patches
           path: out/
