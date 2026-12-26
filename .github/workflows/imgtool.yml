@@ -51,7 +51,7 @@ jobs:
           cmake --build "$O/ssl" --target crypto -j"$(nproc)"
 
           FLAGS="-w -std=gnu++20 -O2 -ferror-limit=5 -DFMT_HEADER_ONLY -D_FILE_OFFSET_BITS=64"
-          for d in core/fs_mgr/include core/fs_mgr/libfstab/include core/fs_mgr/libfiemap/include \
+          for d in core/fs_mgr core/fs_mgr/include core/fs_mgr/libfstab/include core/fs_mgr/libfiemap/include \
                    core/fs_mgr/libdm/include core/fs_mgr/liblp/include core/fs_mgr/libstorage_literals \
                    core/libsparse/include core/libcutils/include libbase/include \
                    extras/ext4_utils/include e2fsprogs/lib gsid/include fmtlib/include boringssl/include; do
