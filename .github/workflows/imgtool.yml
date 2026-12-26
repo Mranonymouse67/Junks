@@ -79,6 +79,8 @@ jobs:
           lib ext4 extras/ext4_utils ext4_utils.cpp wipe.cpp ext4_sb.cpp
           lib sparse core/libsparse $(srcs core/libsparse 'simg|img2|append2')
           lib base libbase $(srcs libbase 'errors_windows|utf8')
+          lib gsi gsid libgsi.cpp
+          lib cutils core/libcutils android_get_control_file.cpp
           # Real libuuid from AOSP e2fsprogs (file list from its Android.bp).
           CC=$TC/aarch64-linux-android35-clang
           for f in clear compare copy gen_uuid isnull pack parse unpack unparse uuid_time; do
@@ -91,7 +93,7 @@ jobs:
           [ "$failed" = 0 ] || { echo "Compile errors above"; exit 1; }
 
           $CXX "$O/imgtool.o" -Wl,--start-group \
-            "$O"/lib{fiemap,dm,lp,wait,ext4,sparse,base,uuid}.a "$O/ssl/libcrypto.a" \
+            "$O"/lib{fiemap,dm,lp,wait,ext4,sparse,base,uuid,gsi,cutils}.a "$O/ssl/libcrypto.a" \
             -Wl,--end-group -static-libstdc++ -llog -lz -o imgtool
           file imgtool
 
