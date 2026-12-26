@@ -1,0 +1,68 @@
+name: Build imgtool
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner label (needs ~400 GB disk, ideally 64 GB RAM)
+        default: self-hosted
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 1440
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        shell: bash
+        run: |
+          set -eo pipefail
+          REPO_DIR=$GITHUB_WORKSPACE
+          AOSP=${AOSP:-$HOME/aosp}
+          BRANCH=${BRANCH:-android16-qpr2-release}
+          [ -f "$REPO_DIR/installer/imgtool.cpp" ] || { echo "installer/imgtool.cpp not found"; exit 1; }
+
+          mkdir -p "$AOSP" "$HOME/bin"
+          free_gb=$(df -BG --output=avail "$AOSP" | tail -1 | tr -dc 0-9)
+          if [ ! -d "$AOSP/.repo" ] && [ "$free_gb" -lt 400 ]; then
+            echo "Need about 400 GB free, have ${free_gb} GB"; exit 1
+          fi
+
+          sudo apt-get update
+          sudo apt-get install -y git-core gnupg flex bison build-essential zip curl zlib1g-dev \
+            libc6-dev-i386 x11proto-core-dev libx11-dev lib32z1-dev libgl1-mesa-dev \
+            libxml2-utils xsltproc unzip fontconfig python3 rsync
+
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          export PATH="$HOME/bin:$PATH"
+          git config --global user.name >/dev/null || git config --global user.name builder
+          git config --global user.email >/dev/null || git config --global user.email builder@localhost
+
+          cd "$AOSP"
+          repo init --partial-clone -b "$BRANCH" -u https://android.googlesource.com/platform/manifest </dev/null
+          repo sync -c -j8 --no-tags
+
+          rm -rf "$AOSP/imgtool"
+          cp -r "$REPO_DIR/installer" "$AOSP/imgtool"
+
+          set +e
+          source build/envsetup.sh
+          lunch aosp_arm64-aosp_current-userdebug || exit 1
+          m imgtool 2>&1 | tee "$AOSP/imgtool_build.log"
+          status=${PIPESTATUS[0]}
+          [ "$status" -eq 0 ] || { echo "Build failed. Log: $AOSP/imgtool_build.log"; exit 1; }
+
+          cp "$ANDROID_PRODUCT_OUT/system/bin/imgtool" "$REPO_DIR/imgtool"
+          echo "Done: $REPO_DIR/imgtool"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: imgtool
+          path: imgtool
+          if-no-files-found: error
