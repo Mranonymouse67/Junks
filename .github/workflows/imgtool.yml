@@ -87,9 +87,9 @@ jobs:
           lib gsi gsid libgsi.cpp
           lib cutils core/libcutils android_get_control_file.cpp
           # Static liblog: the NDK only ships the shared one (sources from its Android.bp).
-          FLAGS="$FLAGS -I$S/logging/liblog/include -DLIBLOG_LOG_TAG=1006 -DSNET_EVENT_LOG_TAG=1397638484 -DANDROID_DEBUGGABLE=0" \
+          FLAGS="$FLAGS -I$S/logging/liblog/include -DLIBLOG_LOG_TAG=1006 -DSNET_EVENT_LOG_TAG=1397638484 -DANDROID_DEBUGGABLE=0 -D__ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__" \
             lib log logging/liblog log_event_list.cpp log_event_write.cpp logger_name.cpp logger_read.cpp \
-            logger_write.cpp logprint.cpp properties.cpp event_tag_map.cpp log_time.cpp pmsg_reader.cpp \
+            logger_write.cpp properties.cpp log_time.cpp pmsg_reader.cpp \
             pmsg_writer.cpp logd_reader.cpp logd_writer.cpp
           # Real libuuid from AOSP e2fsprogs (file list from its Android.bp).
           CC=$TC/aarch64-linux-android35-clang
