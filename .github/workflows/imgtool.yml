@@ -1,65 +1,87 @@
-name: Build imgtool
+name: Build imgtool (NDK)
 
 on:
   workflow_dispatch:
-    inputs:
-      runner:
-        description: Runner label (needs ~400 GB disk, ideally 64 GB RAM)
-        default: self-hosted
-        required: true
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 1440
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      TAG: android-16.0.0_r1
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build
-        shell: bash
+      - name: Fetch only the needed AOSP sources
         run: |
-          set -eo pipefail
-          REPO_DIR=$GITHUB_WORKSPACE
-          AOSP=${AOSP:-$HOME/aosp}
-          BRANCH=${BRANCH:-android16-qpr2-release}
-          [ -f "$REPO_DIR/installer/imgtool.cpp" ] || { echo "installer/imgtool.cpp not found"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          get() {
+            name=$1; path=$2; shift 2
+            git clone -q --depth 1 --branch "$TAG" --filter=blob:none --sparse \
+              "https://android.googlesource.com/$path" "$name"
+            if [ $# -gt 0 ]; then git -C "$name" sparse-checkout set "$@"
+            else git -C "$name" sparse-checkout disable; fi
+          }
+          get core platform/system/core fs_mgr libsparse libcutils/include
+          get libbase platform/system/libbase
+          get logging platform/system/logging liblog/include
+          get extras platform/system/extras ext4_utils
+          get gsid platform/system/gsid include
+          get fmtlib platform/external/fmtlib
+          get boringssl platform/external/boringssl
 
-          mkdir -p "$AOSP" "$HOME/bin"
-          free_gb=$(df -BG --output=avail "$AOSP" | tail -1 | tr -dc 0-9)
-          if [ ! -d "$AOSP/.repo" ] && [ "$free_gb" -lt 400 ]; then
-            echo "Need about 400 GB free, have ${free_gb} GB"; exit 1
-          fi
+      - name: Compile
+        run: |
+          S=$RUNNER_TEMP/src
+          O=$RUNNER_TEMP/obj
+          TC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          CXX=$TC/aarch64-linux-android35-clang++
+          mkdir -p "$O"
 
-          sudo apt-get update
-          sudo apt-get install -y git-core gnupg flex bison build-essential zip curl zlib1g-dev \
-            libc6-dev-i386 x11proto-core-dev libx11-dev lib32z1-dev libgl1-mesa-dev \
-            libxml2-utils xsltproc unzip fontconfig python3 rsync
+          cmake -S "$S/boringssl/src" -B "$O/ssl" \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-35 -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$O/ssl" --target crypto -j"$(nproc)"
 
-          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
-          chmod +x "$HOME/bin/repo"
-          export PATH="$HOME/bin:$PATH"
-          git config --global user.name >/dev/null || git config --global user.name builder
-          git config --global user.email >/dev/null || git config --global user.email builder@localhost
+          FLAGS="-std=gnu++20 -O2 -ferror-limit=5 -DFMT_HEADER_ONLY -D_FILE_OFFSET_BITS=64"
+          for d in core/fs_mgr/include core/fs_mgr/include_fstab core/fs_mgr/libfiemap/include \
+                   core/fs_mgr/libdm/include core/fs_mgr/liblp/include core/fs_mgr/libstorage_literals \
+                   core/libsparse/include core/libcutils/include libbase/include \
+                   extras/ext4_utils/include gsid/include fmtlib/include boringssl/src/include; do
+            FLAGS="$FLAGS -I$S/$d"
+          done
+          FLAGS="$FLAGS -idirafter $S/logging/liblog/include"
 
-          cd "$AOSP"
-          repo init --partial-clone -b "$BRANCH" -u https://android.googlesource.com/platform/manifest </dev/null
-          repo sync -c -j8 --no-tags
+          failed=0
+          lib() {
+            name=$1; dir=$2; shift 2
+            mkdir -p "$O/$name"
+            for f in "$@"; do
+              $CXX $FLAGS -x c++ -c "$S/$dir/$f" -o "$O/$name/${f%.*}.o" || failed=1
+            done
+            $TC/llvm-ar rcs "$O/lib$name.a" "$O/$name"/*.o || failed=1
+          }
+          srcs() {
+            (cd "$S/$1" && ls *.cpp *.c 2>/dev/null | grep -Ev "test|fuzz|bench|windows|$2")
+          }
 
-          rm -rf "$AOSP/imgtool"
-          cp -r "$REPO_DIR/installer" "$AOSP/imgtool"
+          lib fiemap core/fs_mgr/libfiemap $(srcs core/fs_mgr/libfiemap 'binder|passthrough')
+          lib dm core/fs_mgr/libdm $(srcs core/fs_mgr/libdm 'dmctl')
+          lib lp core/fs_mgr/liblp $(srcs core/fs_mgr/liblp 'device_')
+          lib wait core/fs_mgr file_wait.cpp
+          lib ext4 extras/ext4_utils ext4_utils.cpp wipe.cpp ext4_sb.cpp
+          lib sparse core/libsparse $(srcs core/libsparse 'simg|img2|append2')
+          lib base libbase $(srcs libbase 'errors_windows|utf8')
+          $CXX $FLAGS -c installer/imgtool.cpp -o "$O/imgtool.o" || failed=1
+          [ "$failed" = 0 ] || { echo "Compile errors above"; exit 1; }
 
-          set +e
-          source build/envsetup.sh
-          lunch aosp_arm64-aosp_current-userdebug || exit 1
-          m imgtool 2>&1 | tee "$AOSP/imgtool_build.log"
-          status=${PIPESTATUS[0]}
-          [ "$status" -eq 0 ] || { echo "Build failed. Log: $AOSP/imgtool_build.log"; exit 1; }
-
-          cp "$ANDROID_PRODUCT_OUT/system/bin/imgtool" "$REPO_DIR/imgtool"
-          echo "Done: $REPO_DIR/imgtool"
+          $CXX "$O/imgtool.o" -Wl,--start-group \
+            "$O"/lib{fiemap,dm,lp,wait,ext4,sparse,base}.a "$O/ssl/libcrypto.a" \
+            -Wl,--end-group -static-libstdc++ -llog -lz -o imgtool
+          file imgtool
 
       - uses: actions/upload-artifact@v4
         with:
