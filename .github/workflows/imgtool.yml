@@ -51,7 +51,7 @@ jobs:
           cmake --build "$O/ssl" --target crypto -j"$(nproc)"
 
           FLAGS="-w -std=gnu++20 -O2 -ferror-limit=5 -DFMT_HEADER_ONLY -D_FILE_OFFSET_BITS=64"
-          for d in core/fs_mgr/include core/fs_mgr/include_fstab core/fs_mgr/libfiemap/include \
+          for d in core/fs_mgr/include core/fs_mgr/libfstab/include core/fs_mgr/libfiemap/include \
                    core/fs_mgr/libdm/include core/fs_mgr/liblp/include core/fs_mgr/libstorage_literals \
                    core/libsparse/include core/libcutils/include libbase/include \
                    extras/ext4_utils/include e2fsprogs/lib gsid/include fmtlib/include boringssl/include; do
@@ -75,7 +75,8 @@ jobs:
           lib fiemap core/fs_mgr/libfiemap $(srcs core/fs_mgr/libfiemap 'binder|passthrough')
           lib dm core/fs_mgr/libdm $(srcs core/fs_mgr/libdm 'dmctl')
           lib lp core/fs_mgr/liblp $(srcs core/fs_mgr/liblp 'device_')
-          lib wait core/fs_mgr file_wait.cpp
+          lib wait core/fs_mgr file_wait.cpp fs_mgr_dm_linear.cpp
+          lib fstab core/fs_mgr/libfstab slotselect.cpp boot_config.cpp
           lib ext4 extras/ext4_utils ext4_utils.cpp wipe.cpp ext4_sb.cpp
           lib sparse core/libsparse $(srcs core/libsparse 'simg|img2|append2')
           lib base libbase $(srcs libbase 'errors_windows|utf8')
@@ -93,7 +94,7 @@ jobs:
           [ "$failed" = 0 ] || { echo "Compile errors above"; exit 1; }
 
           $CXX "$O/imgtool.o" -Wl,--start-group \
-            "$O"/lib{fiemap,dm,lp,wait,ext4,sparse,base,uuid,gsi,cutils}.a "$O/ssl/libcrypto.a" \
+            "$O"/lib{fiemap,dm,lp,wait,ext4,sparse,base,uuid,gsi,cutils,fstab}.a "$O/ssl/libcrypto.a" \
             -Wl,--end-group -static-libstdc++ -llog -lz -o imgtool
           file imgtool
 
