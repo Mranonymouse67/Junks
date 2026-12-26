@@ -56,7 +56,11 @@ int main(int argc, char** argv) {
     // write never overwrites an existing image
     if (cmd == "write") {
         if (im->BackingImageExists(name)) { fprintf(stderr, "image exists\n"); return 1; }
-        if (!im->CreateBackingImage(name, st.st_size, IImageManager::CREATE_IMAGE_DEFAULT)) return 1;
+        if (!im->CreateBackingImage(name, st.st_size, IImageManager::CREATE_IMAGE_DEFAULT, nullptr)
+                     .is_ok()) {
+            fprintf(stderr, "create failed\n");
+            return 1;
+        }
     }
     std::string dev;
     if (!im->MapImageDevice(name, std::chrono::seconds(10), &dev)) return 1;
