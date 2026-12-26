@@ -30,6 +30,7 @@ jobs:
           get logging platform/system/logging liblog/include
           get extras platform/system/extras ext4_utils
           get gsid platform/system/gsid include
+          get e2fsprogs platform/external/e2fsprogs lib
           get fmtlib platform/external/fmtlib
           git clone -q --depth 1 --branch 0.20250114.0 https://github.com/google/boringssl boringssl
 
@@ -39,18 +40,21 @@ jobs:
           O=$RUNNER_TEMP/obj
           TC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
           CXX=$TC/aarch64-linux-android35-clang++
-          mkdir -p "$O"
+          mkdir -p "$O/uuid"
+
+          SRC=$(find "$GITHUB_WORKSPACE" -name imgtool.cpp -print -quit)
+          [ -n "$SRC" ] || { echo "error: imgtool.cpp is not in this repo. Add installer/imgtool.cpp"; exit 1; }
 
           cmake -S "$S/boringssl" -B "$O/ssl" \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-35 -DCMAKE_BUILD_TYPE=Release
           cmake --build "$O/ssl" --target crypto -j"$(nproc)"
 
-          FLAGS="-std=gnu++20 -O2 -ferror-limit=5 -DFMT_HEADER_ONLY -D_FILE_OFFSET_BITS=64"
+          FLAGS="-w -std=gnu++20 -O2 -ferror-limit=5 -DFMT_HEADER_ONLY -D_FILE_OFFSET_BITS=64"
           for d in core/fs_mgr/include core/fs_mgr/include_fstab core/fs_mgr/libfiemap/include \
                    core/fs_mgr/libdm/include core/fs_mgr/liblp/include core/fs_mgr/libstorage_literals \
                    core/libsparse/include core/libcutils/include libbase/include \
-                   extras/ext4_utils/include gsid/include fmtlib/include boringssl/include; do
+                   extras/ext4_utils/include e2fsprogs/lib gsid/include fmtlib/include boringssl/include; do
             FLAGS="$FLAGS -I$S/$d"
           done
           FLAGS="$FLAGS -idirafter $S/logging/liblog/include"
@@ -75,11 +79,19 @@ jobs:
           lib ext4 extras/ext4_utils ext4_utils.cpp wipe.cpp ext4_sb.cpp
           lib sparse core/libsparse $(srcs core/libsparse 'simg|img2|append2')
           lib base libbase $(srcs libbase 'errors_windows|utf8')
-          $CXX $FLAGS -c installer/imgtool.cpp -o "$O/imgtool.o" || failed=1
+          # Real libuuid from AOSP e2fsprogs (file list from its Android.bp).
+          CC=$TC/aarch64-linux-android35-clang
+          for f in clear compare copy gen_uuid isnull pack parse unpack unparse uuid_time; do
+            $CC -w -O2 -I"$S/e2fsprogs/lib" -include sys/types.h \
+              -DHAVE_UNISTD_H -DHAVE_STDLIB_H -DHAVE_SYS_IOCTL_H -DHAVE_SYS_TIME_H \
+              -c "$S/e2fsprogs/lib/uuid/$f.c" -o "$O/uuid/$f.o" || failed=1
+          done
+          $TC/llvm-ar rcs "$O/libuuid.a" "$O/uuid"/*.o || failed=1
+          $CXX $FLAGS -c "$SRC" -o "$O/imgtool.o" || failed=1
           [ "$failed" = 0 ] || { echo "Compile errors above"; exit 1; }
 
           $CXX "$O/imgtool.o" -Wl,--start-group \
-            "$O"/lib{fiemap,dm,lp,wait,ext4,sparse,base}.a "$O/ssl/libcrypto.a" \
+            "$O"/lib{fiemap,dm,lp,wait,ext4,sparse,base,uuid}.a "$O/ssl/libcrypto.a" \
             -Wl,--end-group -static-libstdc++ -llog -lz -o imgtool
           file imgtool
 
