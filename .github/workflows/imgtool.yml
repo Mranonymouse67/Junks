@@ -2,6 +2,10 @@ name: Build imgtool (NDK)
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - '**/imgtool.cpp'
+      - '.github/workflows/build-imgtool.yml'
 
 permissions:
   contents: read
@@ -27,7 +31,7 @@ jobs:
           }
           get core platform/system/core fs_mgr libsparse libcutils/include
           get libbase platform/system/libbase
-          get logging platform/system/logging liblog/include
+          get logging platform/system/logging liblog
           get extras platform/system/extras ext4_utils
           get gsid platform/system/gsid include
           get e2fsprogs platform/external/e2fsprogs lib
@@ -82,6 +86,11 @@ jobs:
           lib base libbase $(srcs libbase 'errors_windows|utf8')
           lib gsi gsid libgsi.cpp
           lib cutils core/libcutils android_get_control_file.cpp
+          # Static liblog: the NDK only ships the shared one (sources from its Android.bp).
+          FLAGS="$FLAGS -I$S/logging/liblog/include -DLIBLOG_LOG_TAG=1006 -DSNET_EVENT_LOG_TAG=1397638484 -DANDROID_DEBUGGABLE=0" \
+            lib log logging/liblog log_event_list.cpp log_event_write.cpp logger_name.cpp logger_read.cpp \
+            logger_write.cpp logprint.cpp properties.cpp event_tag_map.cpp log_time.cpp pmsg_reader.cpp \
+            pmsg_writer.cpp logd_reader.cpp logd_writer.cpp
           # Real libuuid from AOSP e2fsprogs (file list from its Android.bp).
           CC=$TC/aarch64-linux-android35-clang
           for f in clear compare copy gen_uuid isnull pack parse unpack unparse uuid_time; do
@@ -94,9 +103,10 @@ jobs:
           [ "$failed" = 0 ] || { echo "Compile errors above"; exit 1; }
 
           $CXX "$O/imgtool.o" -Wl,--start-group \
-            "$O"/lib{fiemap,dm,lp,wait,ext4,sparse,base,uuid,gsi,cutils,fstab}.a "$O/ssl/libcrypto.a" \
-            -Wl,--end-group -static-libstdc++ -llog -lz -o imgtool
+            "$O"/lib{fiemap,dm,lp,wait,ext4,sparse,base,uuid,gsi,cutils,fstab,log}.a "$O/ssl/libcrypto.a" \
+            -Wl,--end-group -static -lz -o imgtool
           file imgtool
+          if $TC/llvm-readelf -d imgtool | grep NEEDED; then echo "imgtool is not static"; exit 1; fi
 
       - uses: actions/upload-artifact@v4
         with:
